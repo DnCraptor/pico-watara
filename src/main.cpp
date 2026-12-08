@@ -1896,7 +1896,9 @@ void menu(bool running = true) {
                     snprintf(result, TEXTMODE_COLS, item->text, item->value);
                     break;
                 case CLOCKS:
-                    snprintf(result, TEXTMODE_COLS, "Clocks: %u MHz", (unsigned)clocks_now.cpu);
+                    // Pad the line to overwrite the previous clock values.
+                    snprintf(result, TEXTMODE_COLS, "Clocks: %u MHz, flash %lu MHz  ", (unsigned)clocks_now.cpu,
+                             (unsigned long)((clocks_flash_hz() + MHZ / 2) / MHZ));
                     break;
                 case GAME_PALETTE_LINK:
                     if (!running || !rom_size) snprintf(result, TEXTMODE_COLS, "Save for this game [N/A]");

@@ -2,8 +2,8 @@
  * The low-level clocks.c controller is shared in design with pico-gameboy;
  * this part binds it to Watara's input, menu and board-specific settings. */
 
-/* Keep the existing firmware startup frequency selection. */
-#if PICO_RP2040 && defined(CPU_FREQ)
+/* RP2350 PIO HDMI: use an integer divider at the default CPU clock. */
+#if (PICO_RP2040 && defined(CPU_FREQ)) || (PICO_RP2350 && defined(HDMI))
 static constexpr uint16_t default_cpu_mhz = 252;
 #elif HDMI
 static constexpr uint16_t default_cpu_mhz = 378;
