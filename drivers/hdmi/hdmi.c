@@ -719,5 +719,6 @@ void clrScr(const uint8_t color) {
 }
 
 void __not_in_flash_func(adjust_clk)(void) {
-//    
+    if (SM_video >= 0)
+        pio_sm_set_clkdiv(PIO_VIDEO, SM_video, clock_get_hz(clk_sys) / 252000000.0f);
 }

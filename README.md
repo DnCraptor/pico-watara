@@ -125,7 +125,9 @@ Select a `.sv` or `.bin` cartridge and use:
 - `P`: run the selected ROM and play back its saved `.wvr` recording.
 - `B`: start Demo mode (unchanged).
 - `PageUp` / `PageDown` on a keyboard: move the selection by half a visible page.
-- `F10`: toggle the file browser while a game is running.
+- `F10`: game -> file browser -> settings -> game; before a ROM is loaded,
+  browser -> settings -> browser.
+- `Ctrl+Home`: restart with the firmware's default clock settings.
 
 The viewport scrolls only when the new selection would move outside the currently visible list. `P` continues to act as the in-game `B` key **outside** the file browser.
 
@@ -183,6 +185,21 @@ volume, so an open replay file is not invalidated.
 ## Clocking
 
 The normal default system clock is 366 MHz for VGA and TV-SOFT builds. HDMI builds use 378 MHz, which gives an exact 1.5 divider for the 252 MHz HDMI PIO clock. The special RP2040 `CPU_FREQ` build path remains unchanged.
+
+The Clocks screen replaces Overclocking. Select CPU frequency, flash limit
+(RP2350) or flash divider (RP2040), PSRAM limit when available, and RP2350
+core voltage (Auto or 1.30 to 1.80 V). Actual clock rates are shown below
+the settings. Left/Right changes a value; A/Start applies the selection
+and B/Select returns, saving successfully applied clocks.
+
+Clock settings are stored in `/.config/watara/<platform>/<video>/clocks.cfg`,
+independently of the existing `emulator.cfg`. Ctrl+Home or holding Select
+at power-on restores and saves the firmware defaults. Overclocking and
+overvoltage are outside rated operating conditions and may damage hardware.
+
+Opening the file browser stops recording/playback, as before. Returning
+to the same game via settings preserves the emulator state and pauses the
+Demo countdown for the entire browser/settings visit.
 
 ## MURMULATOR 2 audio
 
