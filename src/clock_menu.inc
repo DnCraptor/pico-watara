@@ -77,7 +77,7 @@ static bool clocks_load_config(clock_settings_t& result) {
 }
 
 static bool clocks_save_config() {
-    if (fs.fs_type == 0 && f_mount(&fs, "", 1) != FR_OK) return false;
+    if (sd_mount() != FR_OK) return false;
     config_mkdirs();
     char path[256], data[128];
     clocks_config_path(path, sizeof path);
@@ -103,9 +103,7 @@ static bool clocks_apply(const clock_settings_t& s) {
         watara_psram_reclock();
         adjust_clk();
         i2s_reclock(&i2s_config);
-        nespad_reclock(clock_get_hz(clk_sys) / KHZ);
-        ps2kbd.reclock();
-        sdcard_reclock();
+        ch_services_reclock(); // gamepad, keyboard and SD of Common
     }
     if (render_ready) multicore_lockout_end_blocking();
     return ok;

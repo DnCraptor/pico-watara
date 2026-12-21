@@ -101,9 +101,7 @@ TV-SOFT supports PAL and NTSC with persistent TV-system selection. The `Colors` 
 
 ## Demo mode
 
-Demo mode automatically walks through cartridges in `/WATARA` in alphabetical order.
-
-It can be started either from the file browser with `B` or from the emulator menu. The selected duration is persistent. Available per-game durations are:
+Demo mode automatically walks through the cartridges of a directory in alphabetical order: the directory the browser shows (`B` there, or Start Demo in the menu opened from the browser) or the one of the running cartridge (Start Demo in a game). The selected duration is persistent. Available per-game durations are:
 
 - 15 seconds
 - 30 seconds
@@ -118,18 +116,18 @@ The active cartridge name is shown along the bottom of the output while Demo mod
 
 ## File browser controls
 
-Select a `.sv` or `.bin` cartridge and use:
+The file browser and the SD, keyboard and gamepad services come from the `launcher` submodule (pico-launcher Common), as in the Game Boy, WonderSwan and Gamate emulators. Select a `.sv` or `.bin` cartridge and use:
 
 - `Start` / `Enter`: run the selected ROM normally.
 - `R`: run the selected ROM and start a new input recording (overwrites its existing `.wvr`).
 - `P`: run the selected ROM and play back its saved `.wvr` recording.
-- `B`: start Demo mode (unchanged).
-- `PageUp` / `PageDown` on a keyboard: move the selection by half a visible page.
-- `F10`: game -> file browser -> settings -> game; before a ROM is loaded,
-  browser -> settings -> browser.
+- `B` / `X` (`A` / `Z` with Swap AB): Demo mode of this directory.
+- `Select` / `Backspace` / `Esc`: back to the running game (over a game).
+- `F10` / `Start+Select`: settings (over a running game: then the game).
+- `PageUp` / `PageDown`, `Home` / `End`, `F1` help, `F3` / `F4` view / edit, `F8` delete.
+- A `.uf2` file: when a compatible Resident started this firmware, it is handed over to the Resident (settings saved, SD unmounted, reset); only the Resident writes firmware flash. On RP2350 the UF2 also carries a matching Resident: started directly (BOOTSEL), the firmware installs it once.
 - `Ctrl+Home`: restart with the firmware's default clock settings.
-
-The viewport scrolls only when the new selection would move outside the currently visible list. `P` continues to act as the in-game `B` key **outside** the file browser.
+ `P` continues to act as the in-game `B` key **outside** the file browser.
 
 ## Input recording and playback
 
@@ -155,6 +153,25 @@ save/load shortcuts:
 
 - `Ctrl+F1` through `Ctrl+F8`: save to the corresponding slot.
 - `Alt+F1` through `Alt+F8`: load the corresponding slot.
+- Gamepad `Start+Down` / `Start+Up`: quick save / load of the current slot (as in pico-nes). Hold the direction first, then press Start; Start, Up and Down are hidden from the game until released.
+
+## Palette hotkeys
+
+- `F1` ... `F4`: a new random colour of one shade (RGB0 ... RGB3); nothing is saved or linked, the Palette setting stays as it is.
+- `F6`: new random colours of all four shades on the fly; the Palette setting stays as it is, nothing is saved.
+- `F7`: new random colours as Palette: CUSTOM, saved for this game.
+- `F8`: save the current game's palette as its `.ini`.
+- `F9`: the default palette.
+
+A game's `.ini` palette applies to that cartridge only: the next one (in Demo mode too) starts from the Palette setting again, and the settings never take a game's colours.
+
+## Settings menu
+
+The same order as the other murmHandheld emulators: Return to game, Save state / Load state, Reset to ROM select, Start recording game / Play recording game (as R / P in the browser: the cartridge under the browser cursor when the menu was opened from the browser, otherwise the running one), Demo game time, Demo name OSD, Start Demo, the settings, Clocks, **Unlink all sticky game palettes** (every `/.config/watara/<game>.ini` is moved to `/.config/watara/unlinked/`, kept on the card) and **Hard Reset** last (Return to launcher with `/.firmware`).
+
+## Activity LED
+
+The built-in LED is on only while the SD card is accessed or the flash is erased or programmed (a cartridge written to the flash, the settings and saves on the card); XIP reads of the flash and the PSRAM do not light it.
 
 Files are read and written in `/.config/watara/`, not `/WATARA/`. The directory
 is created when necessary. Existing `.save` files previously written to
@@ -207,7 +224,11 @@ For MURMULATOR 2, PWM stereo uses GP10/GP11. This avoids GP8, which is used as t
 
 ## Building
 
-The project uses Raspberry Pi Pico SDK 2.2.0, CMake and the ARM GCC toolchain supplied by the Pico VS Code environment.
+The project uses Raspberry Pi Pico SDK 2.2.0, CMake and the ARM GCC toolchain supplied by the Pico VS Code environment. Initialize the pinned `launcher` submodule first:
+
+```sh
+git submodule update --init --recursive
+```
 
 For the complete release matrix on Windows run:
 
@@ -257,6 +278,10 @@ z0p1-watara-TV-SOFT-I2S-2.2.1.uf2
 m2p2-watara-HDMI-I2S-2.2.1.uf2
 PCp2-watara-VGA-PWM-2.2.1.uf2
 ```
+
+## TODO:
+
+- [ ] USB gamepads: pico-launcher Common has no XInput (`CFG_TUH_XINPUT 0`); the former `xinput_host.c` / `joy_hid.cpp` gamepad support is not used since the integration.
 
 ## Credits
 
