@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <hardware/flash.h>
 #include <hardware/clocks.h>
 #include <hardware/vreg.h>
@@ -24,16 +25,69 @@ extern "C" {
 #include "audio.h"
 #include "psram.h"
 #include "clocks.h"
-#include "sdcard.h"
+#include "activity_led.h"
 
 #include "nespad.h"
 #include "ff.h"
-#include "ps2kbd_mrmltr.h"
+#include "browser_api.h"
+#include "resident_services.h"
+#include "resident_keyboard.h"
+#include "launcher_client.h"
+#if CH_EMBEDDED_RESIDENT
+#include <pico/runtime_init.h>
+#include "resident_activate_hw.h"
+#include "resident_direct_boot.h"
+#endif
+#include "ui/ui_input.h"
+#include "ui/ui_widgets.h"
 
 #define HOME_DIR "\\WATARA"
 #define SAVE_DIR "/.config/watara"
-extern char __flash_binary_end;
-#define FLASH_TARGET_OFFSET (((((uintptr_t)&__flash_binary_end - XIP_BASE) / FLASH_SECTOR_SIZE) + 4) * FLASH_SECTOR_SIZE)
+extern "C" const uint8_t __flash_binary_end[];
+extern "C" char __flash_binary_start;
+#define FLASH_TARGET_OFFSET (((((uintptr_t)__flash_binary_end - XIP_BASE) / FLASH_SECTOR_SIZE) + 4) * FLASH_SECTOR_SIZE)
+
+/* pico-launcher: the Resident that started this image (if any) owns the
+   firmware flash; a .uf2 chosen in the browser is handed over to it. */
+static ch_launcher_owner_t launcher_owner;
+#if CH_EMBEDDED_RESIDENT
+extern "C" const uint32_t __vectors[];
+extern "C" void ch_application_menu_entry(void);
+static boot_info_t launcher_boot_info;
+static bool launcher_boot_info_valid;
+static ch_install_result_t launcher_install_result = CH_INSTALL_DENIED;
+static bool launcher_install_attempted;
+
+// Capture the ROM's original boot route before SDK bootrom reset or any
+// emulator initialization. No flash write or high-XIP probe at this stage.
+static void watara_capture_boot_info() {
+    launcher_boot_info_valid = rom_get_boot_info(&launcher_boot_info);
+}
+PICO_RUNTIME_INIT_FUNC_RUNTIME(watara_capture_boot_info, "00040");
+
+static bool watara_direct_boot() {
+    return ch_direct_boot_matches(launcher_boot_info_valid, launcher_boot_info.boot_type,
+        launcher_boot_info.partition, launcher_boot_info.tbyb_and_update_info,
+        launcher_boot_info.reboot_params[0], (uintptr_t)&__flash_binary_start,
+        (uintptr_t)__vectors, (const uint8_t *)__vectors,
+        (uintptr_t)__ch_resident_bundle_start__, (uintptr_t)&ch_application_menu_entry);
+}
+
+/* A direct (BOOTSEL) start installs the embedded Resident once */
+static void watara_install_resident() {
+    if (launcher_owner.command || !watara_direct_boot()) return;
+    launcher_install_attempted = true;
+    // One temporary internal SRAM sector, not the core0 stack.
+    auto *sector = (uint32_t *)malloc(CH_BUNDLE_SECTOR_SIZE);
+    if (!sector) {
+        launcher_install_result = CH_INSTALL_INVALID;
+        return;
+    }
+    launcher_install_result = ch_resident_activate_embedded(CH_INSTALL_DIRECT,
+        __vectors[1], CH_EMBEDDED_PROFILE, CH_EMBEDDED_VIDEO, CH_EMBEDDED_FLAGS, sector);
+    free(sector); // success reboots into Resident and never returns
+}
+#endif
 static uintptr_t rom = XIP_BASE + FLASH_TARGET_OFFSET;
 
 #define AUDIO_SAMPLE_RATE SV_SAMPLE_RATE
@@ -46,7 +100,8 @@ static bool rom_image_damaged = false;
 #define CLOCKS_RESET_MAGIC 0x4B4C4352u
 static volatile uint32_t __uninitialized_ram(clocks_reset_magic);
 
-static FATFS fs;
+/* Common owns the one FATFS volume and keeps it mounted */
+static inline FRESULT sd_mount() { return ch_services_sd_mount() ? FR_OK : FR_NOT_READY; }
 bool volatile reboot = false;
 bool limit_fps = true;
 semaphore vga_start_semaphore;
@@ -145,7 +200,7 @@ controller gamepad1 = { false, false, false, false, false, false, false, false }
 bool swap_ab = false;
 
 void gamepad1_update() {
-    nespad_read();
+    ch_services_gamepad_poll();
 
     if ((nespad_state & DPAD_DOWN) && (nespad_state & DPAD_UP)) nespad_state = 0;
     
@@ -177,19 +232,37 @@ static bool isInReport(hid_keyboard_report_t const* report, const unsigned char 
 static volatile bool altPressed = false;
 static volatile bool ctrlPressed = false;
 static volatile uint8_t fxPressedV = 0;
-static volatile bool pageUpPressed = false;
-static volatile bool pageDownPressed = false;
 static volatile bool palette_random_requested = false;
 static volatile bool palette_random_save_requested = false;
 static volatile bool palette_save_requested = false;
 static volatile bool palette_default_requested = false;
 static volatile bool filebrowser_toggle_requested = false;
 static bool browser_f10_menu = false;
-// Written by USB/keyboard (core 1), consumed by the file browser (core 0).
-static volatile bool replay_browser_active = false;
-static volatile uint8_t replay_browser_command = 0;
+/* While Common owns the browser, gameplay/menu hotkeys are not queued; the
+   report hook still tracks held controls and the reset chords. */
+static volatile bool browser_active = false;
+static volatile uint8_t palette_shade_random_requested = 0; // F1..F4: one shade
 enum replay_launch_t : uint8_t { REPLAY_LAUNCH_NORMAL, REPLAY_LAUNCH_RECORD, REPLAY_LAUNCH_PLAY };
 static replay_launch_t replay_launch = REPLAY_LAUNCH_NORMAL;
+
+/* Ctrl+Alt+Del, Ctrl+Home, Hard Reset and the UF2 handoff: release QMI CS1,
+   lower clk_sys and VREG, then the watchdog resets the board */
+static void __no_inline_not_in_flash_func(watara_safe_reset)() {
+    watchdog_enable(100, true);
+#if PICO_RP2350
+    /* Nothing may touch PSRAM again after QMI is prepared for reset. */
+    save_and_disable_interrupts();
+    watara_psram_prepare_reset();
+    set_sys_clock_khz(150000, false);
+    vreg_set_voltage(VREG_VOLTAGE_1_10);
+    sleep_ms(10);
+#else
+    set_sys_clock_khz(125000, false);
+#endif
+    watchdog_enable(10, true);
+    while (true)
+        tight_loop_contents();
+}
 
 void
 __not_in_flash_func(process_kbd_report)(hid_keyboard_report_t const* report, hid_keyboard_report_t const* prev_report) {
@@ -198,12 +271,6 @@ __not_in_flash_func(process_kbd_report)(hid_keyboard_report_t const* report, hid
         printf("%2.2X", i);
     printf("\r\n");
      */
-    if (replay_browser_active) {
-        if (isInReport(report, HID_KEY_R) && !isInReport(prev_report, HID_KEY_R))
-            replay_browser_command = 'R';
-        if (isInReport(report, HID_KEY_P) && !isInReport(prev_report, HID_KEY_P))
-            replay_browser_command = 'P';
-    }
     uint8_t h_code = -1;
     if ( isInReport(report, HID_KEY_0) || isInReport(report, HID_KEY_KEYPAD_0)) h_code = 0;
     else if ( isInReport(report, HID_KEY_1) || isInReport(report, HID_KEY_KEYPAD_1)) h_code = 1;
@@ -226,7 +293,7 @@ __not_in_flash_func(process_kbd_report)(hid_keyboard_report_t const* report, hid
     keyboard.bits.select = isInReport(report, HID_KEY_BACKSPACE) || isInReport(report, HID_KEY_ESCAPE) || isInReport(report, HID_KEY_KEYPAD_ADD);
 
     keyboard.bits.a = isInReport(report, HID_KEY_Z) || isInReport(report, HID_KEY_O) || isInReport(report, HID_KEY_KEYPAD_0);
-    keyboard.bits.b = isInReport(report, HID_KEY_X) || (!replay_browser_active && isInReport(report, HID_KEY_P)) || isInReport(report, HID_KEY_KEYPAD_DECIMAL);
+    keyboard.bits.b = isInReport(report, HID_KEY_X) || (!browser_active && isInReport(report, HID_KEY_P)) || isInReport(report, HID_KEY_KEYPAD_DECIMAL);
 
     bool b7 = isInReport(report, HID_KEY_KEYPAD_7);
     bool b9 = isInReport(report, HID_KEY_KEYPAD_9);
@@ -238,34 +305,20 @@ __not_in_flash_func(process_kbd_report)(hid_keyboard_report_t const* report, hid
     keyboard.bits.left = b7 || b1 || isInReport(report, HID_KEY_ARROW_LEFT) || isInReport(report, HID_KEY_A) || isInReport(report, HID_KEY_KEYPAD_4);
     keyboard.bits.right = b9 || b3 || isInReport(report, HID_KEY_ARROW_RIGHT)  || isInReport(report, HID_KEY_D) || isInReport(report, HID_KEY_KEYPAD_6);
 
-    altPressed = (report->modifier & 0x44u) || isInReport(report, HID_KEY_ALT_LEFT) || isInReport(report, HID_KEY_ALT_RIGHT);
-    ctrlPressed = (report->modifier & 0x11u) || isInReport(report, HID_KEY_CONTROL_LEFT) || isInReport(report, HID_KEY_CONTROL_RIGHT);
-    if (isInReport(report, HID_KEY_PAGE_UP) && !isInReport(prev_report, HID_KEY_PAGE_UP))
-        pageUpPressed = true;
-    if (isInReport(report, HID_KEY_PAGE_DOWN) && !isInReport(prev_report, HID_KEY_PAGE_DOWN))
-        pageDownPressed = true;
-    
+    altPressed = (report->modifier & (KEYBOARD_MODIFIER_LEFTALT | KEYBOARD_MODIFIER_RIGHTALT)) != 0;
+    ctrlPressed = (report->modifier & (KEYBOARD_MODIFIER_LEFTCTRL | KEYBOARD_MODIFIER_RIGHTCTRL)) != 0;
+
     const bool reset_clocks = ctrlPressed && !altPressed && isInReport(report, HID_KEY_HOME);
     if (reset_clocks || (altPressed && ctrlPressed && isInReport(report, HID_KEY_DELETE))) {
         if (reset_clocks) {
             clocks_reset_magic = CLOCKS_RESET_MAGIC;
             __dmb();
         }
-        watchdog_enable(100, true);
-#if PICO_RP2350
-        /* Nothing may touch PSRAM again after QMI is prepared for reset. */
-        save_and_disable_interrupts();
-        watara_psram_prepare_reset();
-        set_sys_clock_khz(150000, false);
-        vreg_set_voltage(VREG_VOLTAGE_1_10);
-        sleep_ms(10);
-#else
-        set_sys_clock_khz(125000, false);
-#endif
-        watchdog_enable(10, true);
-        while(true) {
-            tight_loop_contents();
-        }
+        watara_safe_reset();
+    }
+    if (browser_active) { // the browser of Common has its own keys
+        fxPressedV = 0;
+        return;
     }
     if (ctrlPressed || altPressed) {
         uint8_t fxPressed = 0;
@@ -279,6 +332,10 @@ __not_in_flash_func(process_kbd_report)(hid_keyboard_report_t const* report, hid
         else if (isInReport(report, HID_KEY_F8)) fxPressed = 8;
         fxPressedV = fxPressed;
     } else {
+        static const uint8_t shade_keys[4] = { HID_KEY_F1, HID_KEY_F2, HID_KEY_F3, HID_KEY_F4 };
+        for (uint8_t k = 0; k < 4; ++k)
+            if (isInReport(report, shade_keys[k]) && !isInReport(prev_report, shade_keys[k]))
+                palette_shade_random_requested = (uint8_t)(k + 1);
         if (isInReport(report, HID_KEY_F6) && !isInReport(prev_report, HID_KEY_F6))
             palette_random_requested = true;
         if (isInReport(report, HID_KEY_F7) && !isInReport(prev_report, HID_KEY_F7))
@@ -292,11 +349,6 @@ __not_in_flash_func(process_kbd_report)(hid_keyboard_report_t const* report, hid
     }
 }
 
-Ps2Kbd_Mrmltr ps2kbd(
-    pio1,
-    PS2KBD_GPIO_FIRST,
-    process_kbd_report
-);
 
 static const uint8 palettes[SV_COLOR_SCHEME_COUNT][12] = {
         {   /* SV_COLOR_SCHEME_DEFAULT */
@@ -574,17 +626,10 @@ uint64_t start_time;
 i2s_config_t i2s_config;
 #define AUDIO_FREQ SV_SAMPLE_RATE
 
-typedef struct __attribute__((__packed__)) {
-    bool is_directory;
-    bool is_executable;
-    size_t size;
-    char filename[79];
-} file_item_t;
-
-constexpr int max_files = 600;
-file_item_t * fileItems = (file_item_t *)(&SCREEN[0][0]);
-
 static bool demo_requested = false;
+/* The directory Demo plays: the browser's one, or the running cartridge's */
+static char demo_dir[256] = HOME_DIR;
+static char rom_dir[256] = HOME_DIR; // the directory of the loaded cartridge
 static bool demo_active = false;
 static bool demo_advance_pending = false;
 static uint64_t demo_game_started_at = 0;
@@ -642,37 +687,10 @@ static void demo_draw_title_overlay(void) {
 }
 
 
-int compareFileItems(const void* a, const void* b) {
-    const auto* itemA = (file_item_t *)a;
-    const auto* itemB = (file_item_t *)b;
-    // Directories come first
-    if (itemA->is_directory && !itemB->is_directory)
-        return -1;
-    if (!itemA->is_directory && itemB->is_directory)
-        return 1;
-    // Sort files alphabetically
-    return strcmp(itemA->filename, itemB->filename);
-}
 
-bool isExecutable(const char pathname[255],const char *extensions) {
-    char *pathCopy = strdup(pathname);
-    const char* token = strrchr(pathCopy, '.');
-
-    if (token == nullptr) {
-        return false;
-    }
-
-    token++;
-
-    while (token != NULL) {
-        if (strstr(extensions, token) != NULL) {
-            free(pathCopy);
-            return true;
-        }
-        token = strtok(NULL, ",");
-    }
-    free(pathCopy);
-    return false;
+static bool is_rom_filename(const char *name) {
+    const char *dot = name ? strrchr(name, '.') : nullptr;
+    return dot && (!strcasecmp(dot, ".sv") || !strcasecmp(dot, ".bin"));
 }
 
 static bool game_palette_linked = false;
@@ -840,13 +858,11 @@ bool filebrowser_loadfile(const char pathname[256]) {
                         }
                     }
 
-                    gpio_put(PICO_DEFAULT_LED_PIN, flash_target_offset >> 13 & 1);
                     flash_target_offset += FLASH_SECTOR_SIZE;
                 }
             }
             while (read_result == FR_OK && bytes_read != 0);
 
-            gpio_put(PICO_DEFAULT_LED_PIN, true);
             multicore_lockout_end_blocking();
             load_ok = !flash_verify_failed && read_result == FR_OK && total_read == load_size;
             f_close(&file);
@@ -866,6 +882,9 @@ bool filebrowser_loadfile(const char pathname[256]) {
     rom_image_damaged = false;
     rom_size = load_size;
     strcpy(filename, fileinfo.fname);
+    snprintf(rom_dir, sizeof(rom_dir), "%s", pathname);
+    if (char *slash = strrchr(rom_dir, '\\')) *slash = '\0';
+    else rom_dir[0] = '\0';
     ++game_load_generation;
     game_palette_linked = game_palette_exists();
     if (settings.palette == PALETTE_CUSTOM_RANDOM) {
@@ -878,7 +897,7 @@ bool filebrowser_loadfile(const char pathname[256]) {
 }
 
 static bool demo_load_next_rom(const char *after_name) {
-    if (FR_OK != f_mount(&fs, "SD", 1))
+    if (FR_OK != sd_mount())
         return false;
 
     char after[79] = { 0 };
@@ -890,14 +909,14 @@ static bool demo_load_next_rom(const char *after_name) {
     while (true) {
         DIR dir;
         FILINFO info;
-        if (FR_OK != f_opendir(&dir, HOME_DIR))
+        if (FR_OK != f_opendir(&dir, demo_dir))
             return false;
 
         char best[79] = { 0 };
         while (f_readdir(&dir, &info) == FR_OK && info.fname[0] != '\0') {
             if (info.fattrib & AM_DIR)
                 continue;
-            if (!isExecutable(info.fname, "sv,bin"))
+            if (!is_rom_filename(info.fname))
                 continue;
             if (after[0] && strcmp(info.fname, after) <= 0)
                 continue;
@@ -912,7 +931,7 @@ static bool demo_load_next_rom(const char *after_name) {
             return false;
 
         char pathname[256];
-        snprintf(pathname, sizeof(pathname), "%s\\%s", HOME_DIR, best);
+        snprintf(pathname, sizeof(pathname), "%s\\%s", demo_dir, best);
         if (!filebrowser_loadfile(pathname)) {
             strncpy(after, best, sizeof(after) - 1);
             after[sizeof(after) - 1] = '\0';
@@ -930,256 +949,210 @@ static bool demo_load_next_rom(const char *after_name) {
     }
 }
 
-bool filebrowser(const char pathname[256], const char executables[11]) {
+/* ------------------------------------------------------------------------
+ * The file browser of pico-launcher Common: cartridges, R/P recording, the
+ * settings, Demo and (from a Resident) firmware.
+ * ---------------------------------------------------------------------- */
+void save_config();
+static ch_browser_location_t fb_location{HOME_DIR, ""};
+enum fb_action_t : uint8_t { FB_NONE, FB_ROM, FB_SETTINGS, FB_DEMO, FB_BACK };
+static fb_action_t fb_action = FB_NONE;
+static bool fb_in_game = false; // the browser was opened over a running game
+
+static bool watara_browser_geometry(void *, ui_video_info_t *info) {
+    info->cols = TEXTMODE_COLS;
+    info->rows = TEXTMODE_ROWS;
+    return true;
+}
+
+static void watara_browser_draw(void *, const char *text, uint32_t length,
+                                uint32_t x, uint32_t y, uint8_t fg, uint8_t bg) {
+    // Common's clipped span is not necessarily NUL-terminated.
+    char line[161];
+    if (length >= sizeof line) length = sizeof line - 1;
+    memcpy(line, text, length);
+    line[length] = '\0';
+    draw_text(line, x, y, fg, bg);
+}
+
+static bool watara_browser_load(void *, const char *path) {
+    if (!path || !filebrowser_loadfile(path)) return false;
+    fb_action = FB_ROM;
+    return true;
+}
+
+static bool watara_browser_rom_selected(void *, const ch_browser_selection_t *sel) {
+    return sel->path && !sel->is_directory && is_rom_filename(sel->filename);
+}
+
+static bool watara_browser_record(void *, const ch_browser_selection_t *sel) {
+    if (!watara_browser_load(nullptr, sel->path)) return false;
+    replay_launch = REPLAY_LAUNCH_RECORD;
+    return true;
+}
+
+static bool watara_browser_play(void *, const ch_browser_selection_t *sel) {
+    if (!watara_browser_load(nullptr, sel->path)) return false;
+    replay_launch = REPLAY_LAUNCH_PLAY;
+    return true;
+}
+
+static bool watara_browser_settings(void *, const ch_browser_selection_t *) {
+    fb_action = FB_SETTINGS;
+    return true;
+}
+
+static bool watara_browser_demo(void *, const ch_browser_selection_t *sel) {
+    snprintf(demo_dir, sizeof(demo_dir), "%s", sel->directory ? sel->directory : HOME_DIR);
+    fb_action = FB_DEMO;
+    return true;
+}
+
+/* SELECT / Backspace: back to the running game */
+static bool watara_browser_in_game(void *, const ch_browser_selection_t *) {
+    return fb_in_game;
+}
+static bool watara_browser_back(void *, const ch_browser_selection_t *) {
+    fb_action = FB_BACK;
+    return true;
+}
+
+static bool watara_browser_disabled(void *, const ch_browser_selection_t *) {
+    return false;
+}
+
+static bool watara_browser_firmware(void *, const char *path) {
+    const uint32_t image_start = (uint32_t)(uintptr_t)&__flash_binary_start;
+    if (!ch_launcher_owner_valid(launcher_owner, image_start)) {
+#if CH_EMBEDDED_RESIDENT
+        char detail[36];
+        if (launcher_install_attempted) {
+            snprintf(detail, sizeof detail, "Activation status: %u", (unsigned)launcher_install_result);
+            ui_message_box("Firmware", "Resident activation failed", detail, 38, 13, 1);
+        } else {
+            snprintf(detail, sizeof detail, "ROM:%d T:%02x P:%d U:%08lx",
+                launcher_boot_info_valid, (unsigned)launcher_boot_info.boot_type,
+                (int)launcher_boot_info.partition, (unsigned long)launcher_boot_info.reboot_params[0]);
+            ui_message_box("Firmware", "Direct boot not confirmed", detail, 38, 13, 1);
+        }
+#else
+        ui_message_box("Firmware", "Resident launcher not confirmed",
+                       "Start Supervision from new launcher", 38, 13, 1);
+#endif
+        sleep_ms(1500);
+        return false;
+    }
+    save_config();
+    uint32_t hash;
+    if (!ch_launcher_prepare_flash(launcher_owner, image_start, path, &hash)) {
+        ui_message_box("Firmware", "Cannot prepare UF2 request",
+                       "No flash changes made", 38, 13, 1);
+        sleep_ms(1500);
+        return false;
+    }
+    if (!ch_services_sd_unmount()) {
+        f_unlink(CH_HANDOFF_REQUEST_FILE);
+        ui_message_box("Firmware", "Cannot unmount SD",
+                       "No flash changes made", 38, 13, 1);
+        sleep_ms(1500);
+        return false;
+    }
+    ch_handoff_set(CH_HANDOFF_FLASH, hash);
+    watara_safe_reset();
+    return false; // reset never returns
+}
+
+static const char *const *watara_browser_help(void *, size_t *count) {
+    static const char *const lines[] = {
+        "Supervision browser",
+        "Enter/START  Open folder / run cartridge",
+        "Arrows/WASD  Move; Home/End  First/last",
+        "PgUp/PgDn    Move by half page",
+        "R/P          Record/play selected ROM",
+        "SELECT/Backspace/Esc  Back to the game",
+        "Pad B / X    Demo of this folder",
+        "F10 or START+SELECT  Settings",
+        "Tab          More footer shortcuts",
+        "F3/F4        View/edit selected file",
+        "F8/Delete    Delete",
+        "UF2          Start from updated Resident",
+        "",
+        "Esc/F1/F10/Enter closes Help"
+    };
+    *count = sizeof(lines) / sizeof(lines[0]);
+    return lines;
+}
+
+/* The browser in text mode.  Returns true with a loaded cartridge; else
+   demo_requested (B), browser_f10_menu (the settings), or - over a running
+   game (in_game) - a closed browser (back to the game). */
+bool filebrowser(const bool in_game) {
+    static const ch_browser_association_t files[] = {
+        {"sv", watara_browser_load, "Run "},
+        {"bin", watara_browser_load, "Run "},
+    };
+    // The A/B swap of the emulator is kept: Demo is on the B button.
+    const ch_browser_hotkey_t keys[] = {
+        {0x13, 0, {"R", "Rec "}, watara_browser_rom_selected, watara_browser_record},
+        {0x19, 0, {"P", "Play "}, watara_browser_rom_selected, watara_browser_play},
+        {0x44, DPAD_START | DPAD_SELECT, {"F10", "Menu"}, nullptr, watara_browser_settings},
+        {0x0e, DPAD_SELECT, {"Sel", "Back"}, watara_browser_in_game, watara_browser_back},
+        {static_cast<uint16_t>(settings.swap_ab ? 0x2c : 0x2d),
+         static_cast<uint32_t>(settings.swap_ab ? DPAD_A : DPAD_B),
+         {settings.swap_ab ? "A/Z" : "B/X", "Demo "}, nullptr, watara_browser_demo},
+        {0, static_cast<uint32_t>(settings.swap_ab ? DPAD_B : DPAD_A), {}, watara_browser_disabled,
+         watara_browser_demo},
+    };
+    const ch_browser_callbacks_t callbacks{nullptr, nullptr, nullptr,
+                                           watara_browser_firmware, watara_browser_help};
+    const ch_browser_options_t options{files, sizeof(files) / sizeof(files[0]),
+                                       keys, sizeof(keys) / sizeof(keys[0]), &fb_location};
+    static const ui_video_backend_t video{nullptr, watara_browser_geometry, watara_browser_draw};
+
     browser_f10_menu = false;
-    bool debounce = true;
-    bool demo_debounce = false;
-    char basepath[256];
-    char tmp[TEXTMODE_COLS + 1];
-    strcpy(basepath, pathname);
-    constexpr int per_page = TEXTMODE_ROWS - 3;
-
+    fb_in_game = in_game;
     update_palette();
-
-    DIR dir;
-    FILINFO fileInfo;
-
-    if (FR_OK != f_mount(&fs, "SD", 1)) {
-        draw_text("SD Card not inserted or SD Card error!", 0, 0, 12, 0);
-        while (true);
-    }
-
-    replay_browser_command = 0;
-    replay_browser_active = true;
-    replay_launch = REPLAY_LAUNCH_NORMAL;
-    while (true) {
-        memset(fileItems, 0, sizeof(file_item_t) * max_files);
-        int total_files = 0;
-
-        snprintf(tmp, TEXTMODE_COLS, "SD:\\%s", basepath);
-        draw_window(tmp, 0, 0, TEXTMODE_COLS, TEXTMODE_ROWS - 1);
-        memset(tmp, ' ', TEXTMODE_COLS);
-        tmp[TEXTMODE_COLS] = '\0';
-        draw_text(tmp, 0, 29, 0, 0);
-        snprintf(tmp, sizeof tmp, "Enter Run Esc Back B Demo F10 Menu %s",
-                 watara_psram_available() ? "PSRAM" : "FLASH");
-        draw_text(tmp, 0, 29, 7, 0);
-
-        if (FR_OK != f_opendir(&dir, basepath)) {
-            draw_text("Failed to open directory", 1, 1, 4, 0);
-            while (true);
+    for (;;) {
+        fb_action = FB_NONE;
+        replay_launch = REPLAY_LAUNCH_NORMAL;
+        graphics_set_mode(TEXTMODE_DEFAULT);
+        browser_active = true;
+        ui_input_flush();
+        ch_services::input = 0;
+        uint32_t storage = CH_UI_STORAGE_FLASH;
+        if (watara_psram_available() && watara_psram_size() != 0) storage |= CH_UI_STORAGE_PSRAM;
+        ui_browser_set_storage_services(storage);
+        const auto result = ui_video_bind(&video) ? ch_browser_run_ex(&callbacks, &options)
+                                                  : CH_BROWSER_ERROR;
+        ui_video_unbind();
+        ui_input_flush();
+        browser_active = false;
+        filebrowser_toggle_requested = false;
+        if (result == CH_BROWSER_ERROR) {
+            draw_text("Browser unavailable", 1, 1, 12, 0);
+            sleep_ms(1000);
+            fb_action = FB_SETTINGS; // the settings stay reachable
         }
-
-        if (strlen(basepath) > 0) {
-            strcpy(fileItems[total_files].filename, "..\0");
-            fileItems[total_files].is_directory = true;
-            fileItems[total_files].size = 0;
-            total_files++;
-        }
-
-        while (f_readdir(&dir, &fileInfo) == FR_OK &&
-               fileInfo.fname[0] != '\0' &&
-               total_files < max_files
-        ) {
-            // Set the file item properties
-            fileItems[total_files].is_directory = fileInfo.fattrib & AM_DIR;
-            fileItems[total_files].size = fileInfo.fsize;
-            fileItems[total_files].is_executable = isExecutable(fileInfo.fname, executables);
-            strncpy(fileItems[total_files].filename, fileInfo.fname, 78);
-            total_files++;
-        }
-        f_closedir(&dir);
-
-        qsort(fileItems, total_files, sizeof(file_item_t), compareFileItems);
-
-        if (total_files > max_files) {
-            draw_text(" Too many files!! ", TEXTMODE_COLS - 17, 0, 12, 3);
-        }
-
-        int offset = 0;
-        int current_item = 0;
-
-        while (true) {
-            sleep_ms(100);
-
-            const uint8_t replay_command = replay_browser_command;
-            replay_browser_command = 0;
-            if (replay_command && total_files > 0) {
-                const auto item = fileItems[offset + current_item];
-                if (!item.is_directory && item.is_executable) {
-                    // The browser title/paths are displayed using TEXTMODE_COLS,
-                    // but a full ROM path needs the complete 256-byte buffer.
-                    char rom_path[256];
-                    snprintf(rom_path, sizeof(rom_path), "%s\\%s", basepath, item.filename);
-                    if (filebrowser_loadfile(rom_path)) {
-                        replay_launch = replay_command == 'R' ? REPLAY_LAUNCH_RECORD : REPLAY_LAUNCH_PLAY;
-                        replay_browser_active = false;
-                        return true;
-                    }
-                }
-            }
-
-            if (filebrowser_toggle_requested) {
-                filebrowser_toggle_requested = false;
-                browser_f10_menu = true;
-                replay_browser_active = false;
-                return false;
-            }
-
-            if (!debounce) {
-                debounce = !gamepad1.bits.start;
-            }
-
-            if (!gamepad1.bits.b)
-                demo_debounce = true;
-            if (demo_debounce && gamepad1.bits.b) {
+        switch (fb_action) {
+            case FB_ROM:
+                return true;
+            case FB_DEMO:
                 demo_requested = true;
-                replay_browser_active = false;
                 return false;
-            }
-
-            // ESCAPE
-            if (gamepad1.bits.select) {
-                replay_browser_active = false;
+            case FB_SETTINGS:
+                browser_f10_menu = true;
                 return false;
-            }
-
-            if (gamepad1.bits.down) {
-                if (offset + (current_item + 1) < total_files) {
-                    if (current_item + 1 < per_page) {
-                        current_item++;
-                    }
-                    else {
-                        offset++;
-                    }
-                }
-            }
-
-            if (gamepad1.bits.up) {
-                if (current_item > 0) {
-                    current_item--;
-                }
-                else if (offset > 0) {
-                    offset--;
-                }
-            }
-
-            if (gamepad1.bits.right) {
-                offset += per_page;
-                if (offset + (current_item + 1) > total_files) {
-                    offset = total_files - (current_item + 1);
-                }
-            }
-
-            if (gamepad1.bits.left) {
-                if (offset > per_page) {
-                    offset -= per_page;
-                }
-                else {
-                    offset = 0;
-                    current_item = 0;
-                }
-            }
-
-            constexpr int half_page = per_page / 2;
-            if (pageDownPressed) {
-                pageDownPressed = false;
-                int selected = offset + current_item;
-                selected += half_page;
-                if (selected >= total_files) selected = total_files - 1;
-
-                if (selected < offset + per_page) {
-                    current_item = selected - offset;
-                }
-                else {
-                    current_item = per_page - 1;
-                    offset = selected - current_item;
-                }
-            }
-            if (pageUpPressed) {
-                pageUpPressed = false;
-                int selected = offset + current_item;
-                selected -= half_page;
-                if (selected < 0) selected = 0;
-
-                if (selected >= offset) {
-                    current_item = selected - offset;
-                }
-                else {
-                    current_item = 0;
-                    offset = selected;
-                }
-            }
-
-            if (debounce && gamepad1.bits.start) {
-                auto file_at_cursor = fileItems[offset + current_item];
-
-                if (file_at_cursor.is_directory) {
-                    if (strcmp(file_at_cursor.filename, "..") == 0) {
-                        const char* lastBackslash = strrchr(basepath, '\\');
-                        if (lastBackslash != nullptr) {
-                            const size_t length = lastBackslash - basepath;
-                            basepath[length] = '\0';
-                        }
-                    }
-                    else {
-                        sprintf(basepath, "%s\\%s", basepath, file_at_cursor.filename);
-                    }
-                    debounce = false;
-                    break;
-                }
-
-                if (file_at_cursor.is_executable) {
-                    char fullpath[256];
-                    if (snprintf(fullpath, sizeof fullpath, "%s\\%s", basepath, file_at_cursor.filename) >= (int)sizeof fullpath) {
-                        debounce = false;
-                        continue;
-                    }
-                    if (filebrowser_loadfile(fullpath)) {
-                        replay_launch = REPLAY_LAUNCH_NORMAL;
-                        replay_browser_active = false;
-                        return true;
-                    }
-                    debounce = false;
-                }
-            }
-
-            for (int i = 0; i < per_page; i++) {
-                uint8_t color = 11;
-                uint8_t bg_color = 1;
-
-                if (offset + i < max_files) {
-                    const auto item = fileItems[offset + i];
-
-
-                    if (i == current_item) {
-                        color = 0;
-                        bg_color = 3;
-                        memset(tmp, 0xCD, TEXTMODE_COLS - 2);
-                        tmp[TEXTMODE_COLS - 2] = '\0';
-                        draw_text(tmp, 1, per_page + 1, 11, 1);
-                        snprintf(tmp, TEXTMODE_COLS - 2, " Size: %iKb, File %lu of %i ", item.size / 1024,
-                                 offset + i + 1,
-                                 total_files);
-                        draw_text(tmp, 2, per_page + 1, 14, 3);
-                    }
-
-                    const auto len = strlen(item.filename);
-                    color = item.is_directory ? 15 : color;
-                    color = item.is_executable ? 10 : color;
-                    //color = strstr((char *)rom_filename, item.filename) != nullptr ? 13 : color;
-
-                    memset(tmp, ' ', TEXTMODE_COLS - 2);
-                    tmp[TEXTMODE_COLS - 2] = '\0';
-                    memcpy(&tmp, item.filename, len < TEXTMODE_COLS - 2 ? len : TEXTMODE_COLS - 2);
-                }
-                else {
-                    memset(tmp, ' ', TEXTMODE_COLS - 2);
-                }
-                draw_text(tmp, 1, i + 1, color, bg_color);
-            }
+            default: // FB_BACK or closed
+                if (in_game) return false;
+                break;
         }
     }
+}
+
+// ABI menu entry belongs to the app's initialized CRT. The Resident
+// transfers via the app reset vector; main opens the same browser.
+extern "C" void ch_application_menu_entry(void) {
+    filebrowser(false);
 }
 
 enum menu_type_e {
@@ -1564,7 +1537,7 @@ static bool config_write(const char* pathname) {
 void load_config() {
     char pathname[256];
 
-    if (FR_OK == f_mount(&fs, "", 1)) {
+    if (FR_OK == sd_mount()) {
         config_mkdirs();
         config_path(pathname, sizeof(pathname));
         config_read(pathname);
@@ -1609,7 +1582,7 @@ void load_config() {
 void save_config() {
     char pathname[256];
 
-    if (fs.fs_type != 0 || FR_OK == f_mount(&fs, "", 1)) {
+    if (FR_OK == sd_mount()) {
         config_mkdirs();
         config_path(pathname, sizeof(pathname));
         config_write(pathname);
@@ -2007,9 +1980,6 @@ static void handle_palette_hotkeys() {
 void __time_critical_func(render_core)() {
     multicore_lockout_victim_init();
 
-    tuh_init(BOARD_TUH_RHPORT);
-    ps2kbd.init_gpio();
-    nespad_begin(clock_get_hz(clk_sys) / 1000, NES_GPIO_CLK, NES_GPIO_DATA, NES_GPIO_LAT);
 
     graphics_init();
 
@@ -2038,7 +2008,6 @@ void __time_critical_func(render_core)() {
 #ifdef TFT
             refresh_lcd();
 #endif
-            ps2kbd.tick();
             gamepad1_update();
             // Core 0 latches the effective (physical or replay) input each frame.
 
@@ -2047,8 +2016,7 @@ void __time_critical_func(render_core)() {
 
         tick = time_us_64();
 
-        tuh_task();
-        // hid_app_task();
+        ch_services_keyboard_poll();
         tight_loop_contents();
     }
 
@@ -2062,6 +2030,11 @@ static int audio_buffer[AUDIO_FREQ / 60] = { 0 };
 static uint8_t buffer[AUDIO_BUFFER_SIZE] = { 0 };
 
 int __time_critical_func(main)() {
+    activity_led_init(); // the LED: SD card and flash erase/program only
+    launcher_owner = ch_launcher_take_owner((uint32_t)(uintptr_t)&__flash_binary_start);
+#if CH_EMBEDDED_RESIDENT
+    watara_install_resident();
+#endif
     const bool clocks_reset = clocks_reset_magic == CLOCKS_RESET_MAGIC;
     clocks_reset_magic = 0;
     if (!clocks_set(clocks_default.cpu, clocks_default.flash, clocks_default.voltage))
@@ -2071,21 +2044,18 @@ int __time_critical_func(main)() {
         rom = WATARA_PSRAM_BASE;
 #endif
 
+    /* Common's keyboard, gamepad and USB host: polled on core1 (render_core),
+       initialized here, before the other PIO users claim their machines */
+    ch_keyboard_set_report_hook(process_kbd_report);
+    ch_services_input_use_core1();
+    ch_services_input_init();
+
     sem_init(&vga_start_semaphore, 0, 1);
     multicore_launch_core1(render_core);
     sem_release(&vga_start_semaphore);
     while (!render_ready) tight_loop_contents();
 
 
-    gpio_init(PICO_DEFAULT_LED_PIN);
-    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
-
-    for (int i = 0; i < 6; i++) {
-        sleep_ms(33);
-        gpio_put(PICO_DEFAULT_LED_PIN, true);
-        sleep_ms(33);
-        gpio_put(PICO_DEFAULT_LED_PIN, false);
-    }
 
     load_config();
 
@@ -2119,7 +2089,8 @@ int __time_critical_func(main)() {
             demo_active = false;
             demo_requested = false;
             demo_advance_pending = false;
-            const bool rom_selected = filebrowser(HOME_DIR, "sv,bin");
+            fb_in_game = false;
+            const bool rom_selected = filebrowser(false);
             if (browser_f10_menu) {
                 browser_f10_menu = false;
                 menu(false);
@@ -2210,7 +2181,7 @@ int __time_critical_func(main)() {
                 replay_stop(); // Browser remounts the SD card.
                 i2s_pause(&i2s_config);
                 graphics_set_mode(TEXTMODE_DEFAULT);
-                filebrowser(HOME_DIR, "sv,bin");
+                filebrowser(true);
 
                 if (demo_requested) {
                     demo_requested = false;

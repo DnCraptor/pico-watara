@@ -12,7 +12,7 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.22)
 set(BUILD_VERSION "2.2.4")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards )
 
@@ -61,10 +61,6 @@ pico_sdk_init()
 
 add_subdirectory(drivers/audio)
 
-add_subdirectory(drivers/ps2kbd)
-add_subdirectory(drivers/nespad)
-add_subdirectory(drivers/fatfs)
-add_subdirectory(drivers/sdcard)
 
 add_subdirectory(drivers/vga-nextgen)
 add_subdirectory(drivers/st7789)
@@ -134,33 +130,58 @@ pico_set_program_version(watara ${BUILD_VERSION})
 
 target_include_directories(${PROJECT_NAME} PRIVATE src)
 
+# Common (the pico-launcher submodule) owns the shared FATFS, SD, keyboard,
+# gamepad and USB drivers and the file browser.  The emulator keeps its own
+# renderer, audio, clocks and cartridge loader.
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/src/resident_keyboard.h")
+	message(FATAL_ERROR "Initialize/update the pico-launcher submodule (git submodule update --init launcher)")
+endif()
+add_subdirectory(launcher EXCLUDE_FROM_ALL)
+string(REGEX MATCH "^[^-]+" launcher_profile "${BUILD_NAME}")
+ch_launcher_add_common(watara_common PROFILE "${launcher_profile}" HID ON)
+target_link_libraries(${PROJECT_NAME} PRIVATE watara_common)
+if (m1p2launcher AND NOT PICO_PLATFORM STREQUAL "rp2040")
+	ch_launcher_add_application_abi(${PROJECT_NAME} LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/memmap.ld")
+elseif (PICO_PLATFORM MATCHES "^rp2350(-arm-s)?$")
+	ch_launcher_add_application_abi(${PROJECT_NAME} EMBED_RESIDENT)
+	set(watara_embed_resident ON)
+else()
+	ch_launcher_add_application_abi(${PROJECT_NAME})
+endif()
+
 IF(TFT)
 	target_link_libraries(${PROJECT_NAME} PRIVATE st7789)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE TFT)
 	SET(BUILD_NAME "${BUILD_NAME}-TFT")
 	IF(ILI9341)
 		SET(BUILD_NAME "${BUILD_NAME}-ILI9341")
+		set(launcher_video TFT-ILI9341)
 		target_compile_definitions(${PROJECT_NAME} PRIVATE ILI9341)
 	ELSE()
 		SET(BUILD_NAME "${BUILD_NAME}-ST7789")
+		set(launcher_video TFT-ST7789)
 	ENDIF()
 ELSEIF(HDMI)
 	target_link_libraries(${PROJECT_NAME} PRIVATE hdmi)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE HDMI)
 	SET(BUILD_NAME "${BUILD_NAME}-HDMI")
+	set(launcher_video HDMI)
 ELSEIF(TV)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE TV)
 	target_link_libraries(${PROJECT_NAME} PRIVATE tv)
 	SET(BUILD_NAME "${BUILD_NAME}-TV")
+	set(launcher_video TV)
 ELSEIF(SOFTTV)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE SOFTTV)
 	target_link_libraries(${PROJECT_NAME} PRIVATE tv-software)
 	SET(BUILD_NAME "${BUILD_NAME}-TV-SOFT")
+	set(launcher_video TV-SOFT)
 ELSE()
 
 	target_compile_definitions(${PROJECT_NAME} PRIVATE VGA)
 	target_link_libraries(${PROJECT_NAME} PRIVATE vga-nextgen)
 	SET(BUILD_NAME "${BUILD_NAME}-VGA")
+	set(launcher_video VGA)
 ENDIF()
 
 IF(NOT I2S)
@@ -179,10 +200,6 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 		graphics
 		audio
 
-		nespad
-		sdcard
-		ps2kbd
-		fatfs
 
 		pico_runtime
         pico_stdlib
@@ -196,8 +213,20 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         hardware_pwm
         hardware_flash
 
-		tinyusb_host tinyusb_board
+		tinyusb_board
 )
 
 target_link_options(${PROJECT_NAME} PRIVATE -Xlinker --print-memory-usage --data-sections --function-sections)
+# The built-in LED shows the SD card and flash erase/program work
+# (src/activity_led.c); XIP reads do not touch it.
+target_link_options(${PROJECT_NAME} PRIVATE
+	-Wl,--wrap=disk_initialize -Wl,--wrap=disk_read -Wl,--wrap=disk_write -Wl,--wrap=disk_ioctl
+	-Wl,--wrap=flash_range_erase -Wl,--wrap=flash_range_program)
+# The normal P2 UF2 contains a board/video-matched, independently linked
+# Resident.  2 MiB is the minimum flash capacity for the packed image.
+if (watara_embed_resident)
+	ch_launcher_add_resident(watara_resident INSTALLABLE
+		PROFILE "${launcher_profile}" VIDEO "${launcher_video}" HID ON FLASH_KIB 2048)
+	ch_launcher_embed_resident(${PROJECT_NAME} watara_resident)
+endif()
 pico_add_extra_outputs(${PROJECT_NAME})
