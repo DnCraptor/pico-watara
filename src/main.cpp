@@ -174,6 +174,53 @@ static uint32_t palette_random_next() {
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     return palette_random_state = x;
 }
+/* F1..F4: a new random colour of one shade from its own pool */
+static void random_shade(const unsigned k) {
+    palette_random_state ^= (uint32_t)time_us_64();
+    switch (k) {
+        case 0: rgb0 = preset_rgb0[palette_random_next() % count_of(preset_rgb0)]; break;
+        case 1: rgb1 = preset_rgb1_at(palette_random_next() % PRESET_RGB1_COUNT); break;
+        case 2: rgb2 = preset_rgb2_at(palette_random_next() % PRESET_RGB2_COUNT); break;
+        default: rgb3 = preset_rgb3[palette_random_next() % count_of(preset_rgb3)]; break;
+    }
+}
+
+/* The palette of the settings (emulator.cfg).  A game's .ini only overrides
+   it while that game runs: the next game (Demo included) starts from it
+   again, and emulator.cfg never gets a game's palette. */
+static struct {
+    uint8_t palette;
+    uint32_t rgb[4];
+    uint8_t preset[4];
+} palette_cfg;
+static bool palette_from_game = false; // the colours in use came from the game's .ini
+
+static void palette_cfg_capture() {
+    palette_cfg.palette = settings.palette;
+    palette_cfg.rgb[0] = settings.rgb0;
+    palette_cfg.rgb[1] = settings.rgb1;
+    palette_cfg.rgb[2] = settings.rgb2;
+    palette_cfg.rgb[3] = settings.rgb3;
+    palette_cfg.preset[0] = settings.preset_rgb0;
+    palette_cfg.preset[1] = settings.preset_rgb1;
+    palette_cfg.preset[2] = settings.preset_rgb2;
+    palette_cfg.preset[3] = settings.preset_rgb3;
+}
+
+static void palette_cfg_restore() {
+    settings.palette = palette_cfg.palette;
+    settings.rgb0 = palette_cfg.rgb[0];
+    settings.rgb1 = palette_cfg.rgb[1];
+    settings.rgb2 = palette_cfg.rgb[2];
+    settings.rgb3 = palette_cfg.rgb[3];
+    settings.preset_rgb0 = palette_cfg.preset[0];
+    settings.preset_rgb1 = palette_cfg.preset[1];
+    settings.preset_rgb2 = palette_cfg.preset[2];
+    settings.preset_rgb3 = palette_cfg.preset[3];
+    palette_from_game = false;
+}
+
+/* new random colours of the four shades (no selector is changed) */
 static void randomize_custom_palette() {
     palette_random_state ^= (uint32_t)time_us_64() ^ (uint32_t)(time_us_64() >> 32);
     rgb0 = preset_rgb0[palette_random_next() % count_of(preset_rgb0)];
@@ -566,6 +613,8 @@ static inline uint32_t fast1of32(uint32_t v, int i) {
     return v;
 }
 
+static void apply_rgb();
+
 static inline void update_palette() {
     if (settings.palette == PALETTE_CUSTOM) {
         rgb0 = settings.rgb0;
@@ -584,6 +633,11 @@ static inline void update_palette() {
         rgb2 = RGB888(palette[6], palette[7], palette[8]);
         rgb3 = RGB888(palette[9], palette[10], palette[11]);
     }
+    apply_rgb();
+}
+
+/* the video palette of the four shades rgb0..rgb3 and the bezel */
+static void apply_rgb() {
     uint32_t r, g, b;
     r = rgb0 >> 16;
     g = (rgb0 >> 8) & 0xFF;
@@ -748,6 +802,34 @@ static bool game_palette_unlink() {
     FRESULT fr=f_unlink(path); return fr==FR_OK || fr==FR_NO_FILE;
 }
 
+/* "Unlink all sticky game palettes": the game .ini files are moved to
+   /.config/watara/unlinked/ (kept on the card, can be moved back) */
+static unsigned unlink_all_game_palettes() {
+    static const char dir_path[] = "/.config/watara";
+    static const char unlinked[] = "/.config/watara/unlinked";
+    static DIR dir;
+    static FILINFO info;
+    static char from[300], to[320];
+    unsigned moved = 0;
+    if (sd_mount() != FR_OK) return 0;
+    f_mkdir("/.config");
+    f_mkdir(dir_path);
+    f_mkdir(unlinked);
+    if (f_opendir(&dir, dir_path) != FR_OK) return 0;
+    while (f_readdir(&dir, &info) == FR_OK && info.fname[0]) {
+        if (info.fattrib & AM_DIR) continue;
+        const size_t len = strlen(info.fname);
+        if (len < 5 || strcasecmp(info.fname + len - 4, ".ini") != 0) continue;
+        snprintf(from, sizeof(from), "%s/%s", dir_path, info.fname);
+        snprintf(to, sizeof(to), "%s/%s", unlinked, info.fname);
+        f_unlink(to); // an older copy of the same game
+        if (f_rename(from, to) == FR_OK) ++moved;
+    }
+    f_closedir(&dir);
+    game_palette_linked = false;
+    return moved;
+}
+
 #if PICO_RP2350
 /* flash_range_erase/program end with the boot-time XIP setup (QSPI clock =
  * clk_sys / PICO_FLASH_SPI_CLKDIV = clk_sys / 2) and flush the XIP cache, so
@@ -886,12 +968,14 @@ bool filebrowser_loadfile(const char pathname[256]) {
     if (char *slash = strrchr(rom_dir, '\\')) *slash = '\0';
     else rom_dir[0] = '\0';
     ++game_load_generation;
+    // Every game starts from the palette of the settings, not from the
+    // previous game's linked one (it used to stay CUSTOM for good).  A linked
+    // .ini then sets the colours of this game only (with Random too).
+    palette_cfg_restore();
     game_palette_linked = game_palette_exists();
-    if (settings.palette == PALETTE_CUSTOM_RANDOM) {
+    palette_from_game = game_palette_linked && game_palette_read();
+    if (!palette_from_game && settings.palette == PALETTE_CUSTOM_RANDOM)
         randomize_custom_palette();
-    } else if (game_palette_linked) {
-        game_palette_linked = game_palette_read();
-    }
 
     return true;
 }
@@ -1169,7 +1253,16 @@ enum menu_type_e {
     GAME_PALETTE_LINK,
     CLOCKS,
     RETURN,
+    START_RECORD,
+    PLAY_RECORD,
+    UNLINK_ALL,
+    HARD_RESET,
 };
+/* Start/Play recording in the menu: as R / P in the browser.  Opened from
+   the browser (F10, START+SELECT) it is the cartridge under the cursor,
+   opened in a game (START+SELECT) the running one. */
+static bool menu_relaunch_rom = false;
+static bool menu_from_browser = false;
 
 typedef bool (*menu_callback_t)();
 
@@ -1383,6 +1476,29 @@ static void replay_draw_record_overlay() {
     demo_title_drawn = true;
 }
 
+bool save();
+bool load();
+
+/* Quick save / load from the gamepad, as in pico-nes: START+DOWN saves,
+   START+UP loads the current slot.  After the action START/UP/DOWN are hidden
+   from the game until each of them is released. */
+static uint8_t quick_mask = 0; // gamepad1.state bits hidden from the game
+static constexpr uint8_t QUICK_START = 0x80, QUICK_UP = 0x08, QUICK_DOWN = 0x04;
+static void quick_save_load() {
+    const uint32_t pad = nespad_state;
+    const bool start = (pad & DPAD_START) != 0, select = (pad & DPAD_SELECT) != 0;
+    const bool up = (pad & DPAD_UP) != 0, down = (pad & DPAD_DOWN) != 0;
+    if (!start) quick_mask &= (uint8_t)~QUICK_START;
+    if (!up) quick_mask &= (uint8_t)~QUICK_UP;
+    if (!down) quick_mask &= (uint8_t)~QUICK_DOWN;
+    // START+SELECT is the menu, UP+DOWN together is ambiguous
+    if (start && !select && !(quick_mask & QUICK_START) && up != down) {
+        if (down) save();
+        else load();
+        quick_mask = (uint8_t)(QUICK_START | (up ? QUICK_UP : 0) | (down ? QUICK_DOWN : 0));
+    }
+}
+
 bool save() {
     char pathname[255];
     const size_t size = supervision_save_state_buf_size();
@@ -1528,8 +1644,20 @@ static bool config_write(const char* pathname) {
     FIL file;
     if (FR_OK != f_open(&file, pathname, FA_CREATE_ALWAYS | FA_WRITE)) return false;
 
+    // a game's linked palette is not the palette of the settings
+    if (!palette_from_game) palette_cfg_capture();
+    SETTINGS out = settings;
+    out.palette = palette_cfg.palette;
+    out.rgb0 = palette_cfg.rgb[0];
+    out.rgb1 = palette_cfg.rgb[1];
+    out.rgb2 = palette_cfg.rgb[2];
+    out.rgb3 = palette_cfg.rgb[3];
+    out.preset_rgb0 = palette_cfg.preset[0];
+    out.preset_rgb1 = palette_cfg.preset[1];
+    out.preset_rgb2 = palette_cfg.preset[2];
+    out.preset_rgb3 = palette_cfg.preset[3];
     UINT bytes_written = 0;
-    const FRESULT fr = f_write(&file, &settings, sizeof(settings), &bytes_written);
+    const FRESULT fr = f_write(&file, &out, sizeof(out), &bytes_written);
     const FRESULT close_fr = f_close(&file);
     return FR_OK == fr && bytes_written == sizeof(settings) && FR_OK == close_fr;
 }
@@ -1576,7 +1704,8 @@ void load_config() {
 #if SOFTTV
     tv_out_mode.tv_system = settings.tv_system ? g_TV_OUT_NTSC : g_TV_OUT_PAL;
 #endif
-
+    palette_cfg_capture(); // the palette of the settings
+    palette_from_game = false;
 }
 
 void save_config() {
@@ -1591,9 +1720,22 @@ void save_config() {
 
 #include "clock_menu.inc"
 
+/* The order of the murmHandheld menu (Game Boy, WonderSwan, Gamate,
+   Supervision): game actions first, then Demo, the settings, Hard Reset last.
+   At most TEXTMODE_ROWS - 2 lines (the title and the build line). */
 const MenuItem menu_items[] = {
-        {"Swap AB <> BA: %s",     ARRAY, &settings.swap_ab,  nullptr, 1, {"NO ",       "YES"}},
+        { "Return to game", RETURN },
+        { "Save state: %i", INT, &settings.save_slot, &save, 5 },
+        { "Load state: %i", INT, &settings.save_slot, &load, 5 },
+        { "Reset to ROM select", ROM_SELECT },
+        { "Start recording game", START_RECORD },
+        { "Play recording game", PLAY_RECORD },
         {},
+        { "Demo game time: %s", ARRAY, &settings.demo_duration, nullptr, 7, { "15 sec", "30 sec", "45 sec", "1 min ", "2 min ", "3 min ", "5 min ", "10 min" } },
+        { "Demo name OSD: %s", ARRAY, &settings.demo_name, nullptr, 1, { "OFF", "ON " } },
+        { "Start Demo", START_DEMO },
+        {},
+        {"Swap AB <> BA: %s",     ARRAY, &settings.swap_ab,  nullptr, 1, {"NO ",       "YES"}},
         { "Ghosting pix: %i ", INT, &settings.ghosting, nullptr, 5 },
         { "Palette: %s ", ARRAY, &settings.palette, nullptr, PALETTE_CUSTOM_RANDOM, {
                   "DEFAULT          " // 0
@@ -1652,24 +1794,15 @@ const MenuItem menu_items[] = {
         { "Gray level: %s", ARRAY, &settings.gray_level, nullptr, 3, {"0", "1", "2", "3"} },
 #endif
         { "Instant ignition simulation: %s",     ARRAY, &settings.instant_ignition,  nullptr, 1, {"NO ",       "YES"}},
-        { "Demo game time: %s", ARRAY, &settings.demo_duration, nullptr, 7, { "15 sec", "30 sec", "45 sec", "1 min ", "2 min ", "3 min ", "5 min ", "10 min" } },
-        { "Demo name OSD: %s", ARRAY, &settings.demo_name, nullptr, 1, { "OFF", "ON " } },
 #if SOFTTV
-        { "" },
         { "TV system %s", ARRAY, &settings.tv_system, nullptr, 1, { "PAL ", "NTSC" } },
         { "Colors: %s", ARRAY, &settings.color_mode, nullptr, 1, { "NO ", "YES" } },
 #endif
-    //{ "Player 1: %s",        ARRAY, &player_1_input, 2, { "Keyboard ", "Gamepad 1", "Gamepad 2" }},
-    //{ "Player 2: %s",        ARRAY, &player_2_input, 2, { "Keyboard ", "Gamepad 1", "Gamepad 2" }},
-    {},
-    { "Save state: %i", INT, &settings.save_slot, &save, 5 },
-    { "Load state: %i", INT, &settings.save_slot, &load, 5 },
-{},
-    { "Clocks", CLOCKS },
-    { "Start Demo", START_DEMO },
-    { "Reset to ROM select", ROM_SELECT },
-    { "Return to game", RETURN }
+        { "Clocks", CLOCKS },
+        { "Unlink all sticky game palettes", UNLINK_ALL },
+        { "Hard Reset", HARD_RESET },
 };
+static_assert(sizeof(menu_items) / sizeof(MenuItem) <= TEXTMODE_ROWS - 2, "the menu does not fit the screen");
 #define MENU_ITEMS_NUMBER (sizeof(menu_items) / sizeof (MenuItem))
 
 static inline void clear_video_frame() {
@@ -1692,14 +1825,32 @@ static void menu_draw_header() {
     draw_text(footer, TEXTMODE_COLS / 2 - strlen(footer) / 2, TEXTMODE_ROWS - 1, 11, 1);
 }
 
+/* the items that need the running cartridge are grey without it */
+static bool menu_item_available(const MenuItem *item, const bool running) {
+    if (item->type == NONE) return false;
+    if (item->type == RETURN) return running;
+    if (item->callback == &save || item->callback == &load || item->type == GAME_PALETTE_LINK)
+        return running && rom_size;
+    if (item->type == START_RECORD || item->type == PLAY_RECORD)
+        return menu_from_browser ? is_rom_filename(fb_location.filename)
+                                 : running && rom_size && !rom_image_damaged;
+    return true;
+}
+
 void menu(bool running = true) {
     bool exit = false;
+    /* a launcher started this firmware (/.firmware): Hard Reset returns there */
+    FILINFO marker;
+    const bool return_to_launcher = f_stat("/.firmware", &marker) == FR_OK &&
+                                    !(marker.fattrib & AM_DIR);
     clear_video_frame();
     graphics_set_mode(TEXTMODE_DEFAULT);
     menu_draw_header();
     // Ignore the Start/Select chord that opened the menu.
     while (gamepad1.bits.start || gamepad1.bits.select) sleep_ms(10);
     uint current_item = 0;
+    while (!menu_item_available(&menu_items[current_item], running))
+        current_item = (current_item + 1) % MENU_ITEMS_NUMBER;
     int8_t hex_digit = -1;
     bool blink = false;
 
@@ -1791,10 +1942,69 @@ void menu(bool running = true) {
                     case GAME_PALETTE_LINK:
                         if (running && gamepad1.bits.start && rom_size) {
                             if (game_palette_linked) {
-                                if (game_palette_unlink()) game_palette_linked = false;
-                            } else {
-                                if (game_palette_write()) game_palette_linked = true;
+                                if (game_palette_unlink()) {
+                                    game_palette_linked = false;
+                                    if (palette_from_game) { // back to the palette of the settings
+                                        palette_cfg_restore();
+                                        if (settings.palette == PALETTE_CUSTOM_RANDOM) randomize_custom_palette();
+                                        update_palette();
+                                    }
+                                }
+                            } else if (game_palette_write()) {
+                                game_palette_linked = true;
+                                palette_from_game = true;
                             }
+                            while (gamepad1.bits.start) sleep_ms(10);
+                        }
+                        break;
+                    case START_RECORD:
+                    case PLAY_RECORD:
+                        if (gamepad1.bits.start && menu_item_available(item, running)) {
+                            if (menu_from_browser) {
+                                // the cartridge under the browser cursor
+                                char path[sizeof(fb_location.directory) + sizeof(fb_location.filename)];
+                                snprintf(path, sizeof(path), "%s\\%s", fb_location.directory, fb_location.filename);
+                                const bool loaded = filebrowser_loadfile(path);
+                                menu_draw_header();
+                                while (gamepad1.bits.start) sleep_ms(10);
+                                if (!loaded) break;
+                            }
+                            replay_launch = item->type == START_RECORD ? REPLAY_LAUNCH_RECORD
+                                                                       : REPLAY_LAUNCH_PLAY;
+                            menu_relaunch_rom = true;
+                            demo_active = demo_requested = demo_advance_pending = false;
+                            exit = true;
+                        }
+                        break;
+                    case UNLINK_ALL:
+                        if (gamepad1.bits.start) {
+                            const unsigned moved = unlink_all_game_palettes();
+                            if (palette_from_game) {
+                                palette_cfg_restore();
+                                if (settings.palette == PALETTE_CUSTOM_RANDOM) randomize_custom_palette();
+                                update_palette();
+                            }
+                            char line[TEXTMODE_COLS];
+                            snprintf(line, sizeof(line), " Unlinked: %u (to /.config/watara/unlinked) ", moved);
+                            draw_text(line, 0, TEXTMODE_ROWS - 1, 12, 1);
+                            while (gamepad1.bits.start) sleep_ms(10);
+                            sleep_ms(1300);
+                            menu_draw_header();
+                        }
+                        break;
+                    case HARD_RESET:
+                        if (gamepad1.bits.start) {
+                            // START held during the launcher's boot selects its USB mode
+                            while (gamepad1.bits.start) sleep_ms(10);
+                            const FRESULT fr = return_to_launcher ? f_unlink("/.firmware") : FR_OK;
+                            if (fr == FR_OK || fr == FR_NO_FILE) {
+                                replay_stop();
+                                save_config();
+                                watara_safe_reset();
+                            }
+                            draw_text("Cannot remove /.firmware", 1, TEXTMODE_ROWS - 1, 12, 1);
+                            sleep_ms(1300);
+                            menu_draw_header();
                         }
                         break;
                     case CLOCKS:
@@ -1813,6 +2023,10 @@ void menu(bool running = true) {
 
                     case START_DEMO:
                         if (gamepad1.bits.start) {
+                            // the directory of the running cartridge, or the browser's one
+                            snprintf(demo_dir, sizeof(demo_dir), "%s",
+                                     running && rom_size && !menu_from_browser ? rom_dir
+                                                                               : fb_location.directory);
                             demo_requested = true;
                             exit = true;
                         }
@@ -1877,10 +2091,17 @@ void menu(bool running = true) {
                     if (!running || !rom_size) snprintf(result, TEXTMODE_COLS, "Save for this game [N/A]");
                     else snprintf(result, TEXTMODE_COLS, "%s", game_palette_linked ? "Unlink game ini file  " : "Save for this game     ");
                     break;
+                case HARD_RESET:
+                    snprintf(result, TEXTMODE_COLS, "%s", return_to_launcher ? "Return to launcher" : item->text);
+                    break;
                 case NONE:
                     color = 6;
                 default:
                     snprintf(result, TEXTMODE_COLS, "%s", item->text);
+            }
+            if (item->type != NONE && !menu_item_available(item, running)) {
+                color = 6;
+                bg_color = 0;
             }
             draw_text(result, x, y, color, bg_color);
             if (item->type == ARRAY && item->value == &settings.palette) {
@@ -1895,14 +2116,14 @@ void menu(bool running = true) {
             exit = true;
 
         if (gamepad1.bits.down && hex_digit < 0) {
-            current_item = (current_item + 1) % MENU_ITEMS_NUMBER;
-            if (menu_items[current_item].type == NONE)
-                current_item++;
+            do {
+                current_item = (current_item + 1) % MENU_ITEMS_NUMBER;
+            } while (!menu_item_available(&menu_items[current_item], running));
         }
         if (gamepad1.bits.up && hex_digit < 0) {
-            current_item = (current_item - 1 + MENU_ITEMS_NUMBER) % MENU_ITEMS_NUMBER;
-            if (menu_items[current_item].type == NONE)
-                current_item--;
+            do {
+                current_item = (current_item - 1 + MENU_ITEMS_NUMBER) % MENU_ITEMS_NUMBER;
+            } while (!menu_item_available(&menu_items[current_item], running));
         }
 
         sleep_ms(125);
@@ -1952,22 +2173,37 @@ void menu(bool running = true) {
 }
 
 static void handle_palette_hotkeys() {
-    if (palette_random_requested) {
+    const uint8_t shade = palette_shade_random_requested;
+    if (shade) { // F1..F4: one shade, nothing saved or linked, the selector kept
+        palette_shade_random_requested = 0;
+        random_shade(shade - 1u);
+        apply_rgb();
+    }
+    if (palette_random_requested) { // F6: all four on the fly, the selector kept
         palette_random_requested = false;
-        settings.palette = PALETTE_CUSTOM_RANDOM;
         randomize_custom_palette();
-        update_palette();
+        apply_rgb();
     }
-    if (palette_random_save_requested) {
+    if (palette_random_save_requested) { // F7: random as CUSTOM, linked to the game
         palette_random_save_requested = false;
-        settings.palette = PALETTE_CUSTOM_RANDOM;
         randomize_custom_palette();
+        settings.palette = PALETTE_CUSTOM;
+        settings.rgb0 = rgb0;
+        settings.rgb1 = rgb1;
+        settings.rgb2 = rgb2;
+        settings.rgb3 = rgb3;
         update_palette();
-        save_config();
+        if (game_palette_write()) {
+            game_palette_linked = true;
+            palette_from_game = true;
+        }
     }
-    if (palette_save_requested) {
+    if (palette_save_requested) { // F8
         palette_save_requested = false;
-        if (game_palette_write()) game_palette_linked = true;
+        if (game_palette_write()) {
+            game_palette_linked = true;
+            palette_from_game = true;
+        }
     }
     if (palette_default_requested) {
         palette_default_requested = false;
@@ -2093,9 +2329,17 @@ int __time_critical_func(main)() {
             const bool rom_selected = filebrowser(false);
             if (browser_f10_menu) {
                 browser_f10_menu = false;
+                menu_from_browser = true;
                 menu(false);
+                menu_from_browser = false;
                 reboot = false;
-                if (!demo_requested) continue;
+                if (menu_relaunch_rom) {
+                    // Start/Play recording: the cartridge under the cursor is loaded
+                    menu_relaunch_rom = false;
+                    rom_loaded = true;
+                } else if (!demo_requested) {
+                    continue;
+                }
             }
 
             if (demo_requested) {
@@ -2218,10 +2462,18 @@ int __time_critical_func(main)() {
                 // F10 in the browser opens settings before resuming.
                 if (browser_f10_menu) {
                     browser_f10_menu = false;
+                    menu_from_browser = true;
                     menu();
+                    menu_from_browser = false;
                     if (reboot) {
                         watchdog_enable(10, true);
                         while (true) tight_loop_contents();
+                    }
+                    if (menu_relaunch_rom) { // Start/Play recording
+                        menu_relaunch_rom = false;
+                        direct_browser_loaded_game = true;
+                        clear_video_frame();
+                        break;
                     }
                     if (demo_requested) break;
                 }
@@ -2282,7 +2534,8 @@ int __time_critical_func(main)() {
                 else if (ctrlPressed) save();
             }
             if (rom_loaded) {
-                const uint8_t live_input = gamepad1.state;
+                quick_save_load(); // gamepad START+DOWN / START+UP
+                const uint8_t live_input = gamepad1.state & (uint8_t)~quick_mask;
                 supervision_set_input(replay_begin_frame(live_input));
                 if (settings.aspect_ratio == 1) {
                     uint32_t sw_w = 240;
@@ -2310,6 +2563,12 @@ int __time_critical_func(main)() {
                     for (int i = 0; i < sizeof(bezel); ++i) {
                         screen[i] = bezel[i] + base_bezel;
                     }
+                }
+                if (menu_relaunch_rom) { // Start/Play recording: the running cartridge again
+                    menu_relaunch_rom = false;
+                    direct_browser_loaded_game = true;
+                    clear_video_frame();
+                    break;
                 }
                 if (demo_requested) {
                     clear_video_frame();
