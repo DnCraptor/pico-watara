@@ -12,7 +12,7 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 cmake_minimum_required(VERSION 3.22)
-set(BUILD_VERSION "2.3.0")
+set(BUILD_VERSION "2.3.1")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards )
 
 #set(PICO_PLATFORM "rp2040" CACHE STRING "Chip type")
