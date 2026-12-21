@@ -116,7 +116,7 @@ The active cartridge name is shown along the bottom of the output while Demo mod
 
 ## File browser controls
 
-The file browser and the SD, keyboard and gamepad services come from the `launcher` submodule (pico-launcher Common), as in the Game Boy, WonderSwan and Gamate emulators. Select a `.sv` or `.bin` cartridge and use:
+The file browser and the SD, keyboard and gamepad services come from the `launcher` submodule (pico-launcher Common), as in the Game Boy, WonderSwan and Gamate emulators. USB gamepads (XInput, DualShock 4 / DualSense, HID pads) are read by Common too and act as an SNES pad on port 1. Select a `.sv` or `.bin` cartridge and use:
 
 - `Start` / `Enter`: run the selected ROM normally.
 - `R`: run the selected ROM and start a new input recording (overwrites its existing `.wvr`).
@@ -278,10 +278,6 @@ z0p1-watara-TV-SOFT-I2S-2.2.1.uf2
 m2p2-watara-HDMI-I2S-2.2.1.uf2
 PCp2-watara-VGA-PWM-2.2.1.uf2
 ```
-
-## TODO:
-
-- [ ] USB gamepads: pico-launcher Common has no XInput (`CFG_TUH_XINPUT 0`); the former `xinput_host.c` / `joy_hid.cpp` gamepad support is not used since the integration.
 
 ## Credits
 
