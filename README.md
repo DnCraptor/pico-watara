@@ -125,7 +125,7 @@ The file browser and the SD, keyboard and gamepad services come from the `launch
 - `Select` / `Backspace` / `Esc`: back to the running game (over a game).
 - `F10` / `Start+Select`: settings (over a running game: then the game).
 - `PageUp` / `PageDown`, `Home` / `End`, `F1` help, `F3` / `F4` view / edit, `F8` delete.
-- A `.uf2` file: when a compatible Resident started this firmware, it is handed over to the Resident (settings saved, SD unmounted, reset); only the Resident writes firmware flash. On RP2350 the UF2 also carries a matching Resident: started directly (BOOTSEL), the firmware installs it once.
+- A `.uf2` file: when a compatible Resident started this firmware, it is handed over to the Resident (settings saved, SD unmounted, reset); only the Resident writes firmware flash. The UF2 (RP2040 and RP2350) also carries a matching Resident: started directly (BOOTSEL), the firmware installs it once.
 - `Ctrl+Home`: restart with the firmware's default clock settings.
  `P` continues to act as the in-game `B` key **outside** the file browser.
 
@@ -229,6 +229,12 @@ The project uses Raspberry Pi Pico SDK 2.2.0, CMake and the ARM GCC toolchain su
 ```sh
 git submodule update --init --recursive
 ```
+
+Configure then checks out the current pico-launcher `main` in `launcher/`
+(CMake option `LAUNCHER_FOLLOW_MAIN`, ON by default), so a launcher change
+needs no new submodule revision here. Without network or with local changes
+in `launcher/` the build uses what is checked out; `-DLAUNCHER_FOLLOW_MAIN=OFF`
+builds the recorded revision (release builds).
 
 For the complete release matrix on Windows run:
 
