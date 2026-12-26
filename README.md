@@ -125,7 +125,7 @@ The file browser and the SD, keyboard and gamepad services come from the `launch
 - `Select` / `Backspace` / `Esc`: back to the running game (over a game).
 - `F10` / `Start+Select`: settings (over a running game: then the game).
 - `PageUp` / `PageDown`, `Home` / `End`, `F1` help, `F3` / `F4` view / edit, `F8` delete.
-- A `.uf2` file: when a compatible Resident started this firmware, it is handed over to the Resident (settings saved, SD unmounted, reset); only the Resident writes firmware flash. The UF2 (RP2040 and RP2350) also carries a matching Resident: started directly (BOOTSEL), the firmware installs it once.
+- A `.uf2` file: flashed by the launcher. When the launcher started this firmware, it gets control at once (settings saved, SD unmounted, reset). Otherwise (flashed by BOOTSEL) the copy of the launcher inside this firmware (RP2040 and RP2350) is used: it stays in the lower flash and is copied to the top 256 KB only when a `.uf2` is chosen, where it flashes the file; starting the emulator writes nothing there (as pico-nes). The top flash is identified first: Murmulator OS / MOS2 is kept (run the `.uf2` from the OS or by BOOTSEL), unknown data is overwritten only after a "Yes". A cartridge in flash never reaches the last 260 KB of the chip; its size is read from the JEDEC ID.
 - `Ctrl+Home`: restart with the firmware's default clock settings.
  `P` continues to act as the in-game `B` key **outside** the file browser.
 
