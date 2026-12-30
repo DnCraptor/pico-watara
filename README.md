@@ -282,10 +282,10 @@ independent build directories; see "TODO" for what it still asks for.
 the sound outputs are listed in "Builds". Examples:
 
 ```text
-m1p1-watara-VGA-PWM-2.3.3.uf2
-m2p2-watara-HDMI-I2S-2.3.3.uf2
-m2p1-watara-TV-SOFT-I2S-2.3.3.uf2
-z0p2-watara-HDMI-PWM-2.3.3.uf2
+m1p1-watara-VGA-PWM-2.3.4.uf2
+m2p2-watara-HDMI-I2S-2.3.4.uf2
+m2p1-watara-TV-SOFT-I2S-2.3.4.uf2
+z0p2-watara-HDMI-PWM-2.3.4.uf2
 ```
 
 ## Credits

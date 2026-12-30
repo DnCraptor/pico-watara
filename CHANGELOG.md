@@ -1,6 +1,10 @@
-# v2.3.3
+# v2.3.4
 
 First release since v2.2.1, for wide testing: builds for every supported board, video and sound output (README, "Builds").
+
+- Waveshare RP2350-PiZero (`z0p2`): the `.uf2` no longer writes a block to the last sector of the flash. Flashed by BOOTSEL it made the top flash "unknown data" for the launcher, and a launcher or Murmulator OS standing there lost that sector
+
+# v2.3.3
 
 - The launcher is no longer written to the top flash when the emulator starts: it stays inside the firmware and is copied there only to flash another `.uf2` chosen in the browser (as pico-nes; pico-launcher ce9395a)
 - The top flash is checked first: Murmulator OS / MOS2 is kept, unknown data is overwritten only after a "Yes"
