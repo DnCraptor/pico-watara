@@ -1,0 +1,57 @@
+{
+  "$schema": "https://raw.githubusercontent.com/rh1tech/frank-firmware/main/schema/firmware.schema.json",
+  "schema": 1,
+  "slug": "pico-watara",
+  "name": "pico-watara",
+  "category": "console",
+  "authors": [
+    "DnCraptor",
+    "xrip"
+  ],
+  "psram": "optional",
+  "audio": [
+    "I2S",
+    "PWM"
+  ],
+  "text": {
+    "en": {
+      "excerpt": "Watara Supervision, with save states, input recording, colour palettes and the bezel of the console around the picture.",
+      "summary": "A Watara Supervision emulator based on the Potator core, for RP2040 and RP2350 boards. Put the games (.sv, .bin) on the SD card and choose one in the browser. On RP2350 with a QSPI PSRAM the game is loaded there; otherwise into flash.",
+      "highlights": [
+        "HDMI, VGA or a TV, depending on the file.",
+        "The picture at its own size, inside the Supervision bezel, or 4:3 on the whole screen (HDMI and TV); gray lines on VGA and HDMI.",
+        "Save states in slots, quick save and load from the gamepad; input recording and playback.",
+        "Colour palettes, random colours, and a palette saved for each game.",
+        "Demo mode: the games of a folder one after another.",
+        "PS/2 and USB keyboards, NES, USB and I2C gamepads.",
+        "The CPU and flash clocks are set in the menu."
+      ]
+    },
+    "ru": {
+      "excerpt": "Watara Supervision: сохранения, запись ввода, палитры и рамка консоли вокруг картинки.",
+      "summary": "Эмулятор Watara Supervision на основе ядра Potator, для плат с RP2040 и RP2350. Игры (.sv, .bin) кладутся на SD-карту и выбираются в браузере. На RP2350 с QSPI PSRAM игра загружается в неё, иначе во флеш.",
+      "highlights": [
+        "HDMI, VGA или телевизор, смотря какой файл.",
+        "Картинка в родном размере, в рамке Supervision или 4:3 на весь экран (HDMI и TV); серые линии на VGA и HDMI.",
+        "Ячейки сохранения, быстрые сохранение и загрузка с геймпада; запись и воспроизведение ввода.",
+        "Палитры, случайные цвета, для каждой игры можно запомнить свою палитру.",
+        "Демо: игры из папки одна за другой.",
+        "Клавиатуры PS/2 и USB, геймпады NES, USB и I2C.",
+        "Частоты процессора и флеша меняются в меню."
+      ]
+    }
+  },
+  "screenshots": [
+    "screens/1.png"
+  ],
+  "entries": [
+    {
+      "id": "pico-watara",
+      "title": "Watara Supervision",
+      "description": "Watara Supervision games from the SD card, with save states, input recording and colour palettes.",
+      "controls": "Arrows, Z: A, X: B, Enter: Start, Backspace: Select. Enter+Backspace: menu, F10: games.",
+      "cover": "cover.png",
+      "launcher": false
+    }
+  ]
+}
