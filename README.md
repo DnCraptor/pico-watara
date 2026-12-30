@@ -2,30 +2,56 @@
 
 Watara Supervision emulator for MURMULATOR-family RP2040/RP2350 boards, based on the Potator emulator core.
 
-## Supported release targets
+## Builds
 
-The release matrix covers both RP2040 and RP2350.
+A release has a file for every line of this table and every video and sound
+output in it: `<prefix>-watara-<video>-<sound>-<version>.uf2`.
 
-Boards:
+| Prefix | Board | Chip | Video | Sound |
+| --- | --- | --- | --- | --- |
+| `m1p1` | MURMULATOR 1.x | RP2040 | HDMI, VGA, TV-SOFT | I2S, PWM |
+| `m1p2` | MURMULATOR 1.x | RP2350 | the same | I2S, PWM |
+| `m2p1` | MURMULATOR 2.0 | RP2040 | the same | I2S, PWM |
+| `m2p2` | MURMULATOR 2.0 | RP2350 | the same | I2S, PWM |
+| `PCp1` | Olimex RP2040-PICO-PC | RP2040 | HDMI | PWM |
+| `PCp2` | Olimex RP2040-PICO-PC | RP2350 | HDMI | PWM |
+| `z0p2` | Waveshare RP2350-PiZero | RP2350B | HDMI | I2S, PWM |
 
-- MURMULATOR 1.x
-- MURMULATOR 2.0
-- Olimex RP2040-PICO-PC
-- Waveshare RP2040-PiZero on RP2040
-- Waveshare RP2350-PiZero on RP2350
+- Video: `HDMI`, `VGA`, `TV-SOFT` (software-generated composite PAL / NTSC).
+- Sound: `I2S` - TDA1387 (PCM5102A on the PiZero); `PWM` - no DAC.
+- The build type is `MinSizeRel`, as in `build_all.bat`.
+- Releases use the recorded launcher revision (`-DLAUNCHER_FOLLOW_MAIN=OFF`).
+- Obsolete and not built any more: `I2S_CS4334` and `m1p2launcher`.
 
-Video outputs:
+## TODO:
 
-- VGA
-- HDMI
-- TV-SOFT composite PAL/NTSC
+Not in the releases:
 
-Audio outputs:
-
-- PWM
-- I2S
-
-The release matrix contains 48 firmware variants: 8 board/platform combinations x 3 video outputs x 2 audio outputs.
+- [ ] TV (`-DTV=ON`, hardware composite): the game is drawn in one tint.
+  `drivers/tv/tv.c:496` takes `pixel >> 6`, and a pixel is a shade (2 bits)
+  with a ghosting level (5 bits) under it. The picture is drawn without
+  `shift_y` and the height of the buffer (`drivers/tv/tv.c:490`), so the lines
+  below the picture come from the memory behind the frame. On MURMULATOR 2.0
+  the output is on GP6..13 (`drivers/tv/tv.h:8`), the pins of the SD card, the
+  PSRAM and the sound; the connector is on GP12..19. NTSC only.
+- [ ] TFT (`-DTFT=ON`, ST7789 and ILI9341): wrong colours of every built-in
+  palette. `RGB888()` gives RGB565 in this build
+  (`drivers/st7789/st7789.h:34`), and `apply_rgb()` takes the value of
+  `src/main.cpp:649` apart as 24 bits. `lcd_set_window()` never writes the
+  high bytes of the columns (`drivers/st7789/st7789.c:105`). The palette and
+  `refresh_lcd()` are in SCRATCH_Y (`drivers/st7789/st7789.c:45`, `:228`): as
+  `Release` it does not link. The SPI clock is clk_sys / 6
+  (`drivers/st7789/st7789.c:32`).
+- [ ] TV and TFT have no scaling (1:1), no gray lines and no Demo title,
+  countdown and REC timer.
+- [ ] Olimex PICO-PC with VGA and TV-SOFT: they do not build, pico-launcher
+  has only HDMI for this board. Its audio jack is PWM.
+- [ ] Waveshare RP2350-PiZero with VGA and TV-SOFT: the board has only an
+  HDMI connector. Waveshare RP2040-PiZero (`z0p1`): pico-launcher has no
+  profile for it.
+- [ ] `build_all.bat` is older than the launcher inside the firmware: it asks
+  for the PICO-PC with VGA and TV-SOFT and for `z0p1`, and stops at the first
+  of them.
 
 ## ROMs and SD-card layout
 
@@ -236,53 +262,30 @@ needs no new submodule revision here. Without network or with local changes
 in `launcher/` the build uses what is checked out; `-DLAUNCHER_FOLLOW_MAIN=OFF`
 builds the recorded revision (release builds).
 
-For the complete release matrix on Windows run:
+One build is chosen by `PICO_PLATFORM`, `PICO_BOARD` and the options `VGA`,
+`HDMI`, `SOFTTV` and `I2S` (PWM when it is off), for example:
 
 ```bat
-build_all.bat
+cmake -S . -B build\m2p2-hdmi-i2s -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel ^
+  -DPICO_PLATFORM=rp2350 -DPICO_BOARD=murmulator2 -DLAUNCHER_FOLLOW_MAIN=OFF ^
+  -DHDMI=ON -DVGA=OFF -DSOFTTV=OFF -DI2S=ON
+cmake --build build\m2p2-hdmi-i2s
 ```
 
-The script locates CMake and Ninja from PATH or the Pico SDK installation under `%USERPROFILE%\.pico-sdk`, creates an independent build directory for each variant and builds the 48 supported RP2040/RP2350 release configurations.
+`build_all.bat` (Windows) locates CMake and Ninja from PATH or the Pico SDK
+installation under `%USERPROFILE%\.pico-sdk` and builds a matrix in
+independent build directories; see "TODO" for what it still asks for.
 
 ## Firmware file names
 
-Firmware names encode board/platform, video, audio and version.
-
-Board/platform prefix:
-
-```text
-m1p1  MURMULATOR 1.x / RP2040
-m2p1  MURMULATOR 2.0 / RP2040
-PCp1  Olimex RP2040-PICO-PC / RP2040
-z0p1  Waveshare RP2040-PiZero
-m1p2  MURMULATOR 1.x / RP2350
-m2p2  MURMULATOR 2.0 / RP2350
-PCp2  Olimex RP2040-PICO-PC / RP2350
-z0p2  Waveshare RP2350-PiZero
-```
-
-Video suffix:
+`<prefix>-watara-<video>-<sound>-<version>.uf2`; the prefixes, the video and
+the sound outputs are listed in "Builds". Examples:
 
 ```text
--VGA
--HDMI
--TV-SOFT
-```
-
-Audio suffix:
-
-```text
--PWM
--I2S
-```
-
-Example names:
-
-```text
-m1p1-watara-VGA-PWM-2.2.1.uf2
-z0p1-watara-TV-SOFT-I2S-2.2.1.uf2
-m2p2-watara-HDMI-I2S-2.2.1.uf2
-PCp2-watara-VGA-PWM-2.2.1.uf2
+m1p1-watara-VGA-PWM-2.3.3.uf2
+m2p2-watara-HDMI-I2S-2.3.3.uf2
+m2p1-watara-TV-SOFT-I2S-2.3.3.uf2
+z0p2-watara-HDMI-PWM-2.3.3.uf2
 ```
 
 ## Credits

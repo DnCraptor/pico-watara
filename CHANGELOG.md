@@ -1,9 +1,36 @@
-# Unreleased
+# v2.3.3
+
+First release since v2.2.1, for wide testing: builds for every supported board, video and sound output (README, "Builds").
 
 - The launcher is no longer written to the top flash when the emulator starts: it stays inside the firmware and is copied there only to flash another `.uf2` chosen in the browser (as pico-nes; pico-launcher ce9395a)
 - The top flash is checked first: Murmulator OS / MOS2 is kept, unknown data is overwritten only after a "Yes"
 - "Return to launcher" only when a launcher started the firmware (a `/.firmware` left on the card is ignored after flashing by BOOTSEL)
 - ROMs in flash: the size of the chip is read from its JEDEC ID and the last 260 KB are never written (before: no limit by the real size)
+- fix: TV-SOFT artifacts on RP2040 (lines shown twice, text mode even in NTSC): the line handler was too slow for the line
+- `CMakeLists.txt`: no forced `set(SOFTTV ON)`; with it a VGA configuration (`build_all.bat` too) was built as TV-SOFT
+
+# v2.3.2
+
+- RP2040: the launcher inside the firmware, as on RP2350
+
+# v2.3.1
+
+- USB gamepads (XInput, DualShock 4 / DualSense, HID pads) act as an SNES pad
+- Murmulator I2C joysticks on the NES connector: Wii, PCF8574 / PCF8575 and MCP23017 button boards, NES and SEGA pads through them
+- fix: the Demo countdown ("0s") stayed over the file browser when Demo ran out of cartridges
+
+# v2.3.0
+
+- pico-launcher inside the firmware: its file browser and its SD, keyboard and gamepad services (the `launcher` submodule)
+- The settings menu in the order of the other murmHandheld emulators: "Start recording game" / "Play recording game", quick save / load, "Unlink all", "Hard Reset"; `F1`..`F4`, `F6`, `F7`
+- The palette saved for one game no longer sticks to the next one
+- Activity LED: on only while the SD card is accessed or the flash is erased or programmed
+
+# v2.2.2 .. v2.2.4
+
+- Waveshare RP2350-PiZero (`z0p2`): I2S sound
+- `F10`: game / file browser / settings; `Ctrl+Home`: restart with the default clock settings of the firmware
+- Overclocking screen; 252 MHz; RXDELAY adjusted
 
 # v2.2.1
 
