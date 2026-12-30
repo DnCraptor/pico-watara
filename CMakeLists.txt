@@ -12,7 +12,7 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 cmake_minimum_required(VERSION 3.22)
-set(BUILD_VERSION "2.3.2")
+set(BUILD_VERSION "2.3.3")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards )
 
 set(PICO_PLATFORM "rp2040" CACHE STRING "Chip type")
@@ -42,7 +42,9 @@ if( ${PICO_PLATFORM} MATCHES "rp2350" )
 option(m1p2launcher "Enable m1p2-launcher support" OFF)
 endif()
 
-set(SOFTTV ON)
+# IDE-local choice of one build; a set() here is stronger than -D on the
+# command line (a VGA configuration became TV-SOFT, in build_all.bat too)
+#set(SOFTTV ON)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
